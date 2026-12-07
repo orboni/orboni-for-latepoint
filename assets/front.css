@@ -1,0 +1,25 @@
+.orboni-latepoint-status {
+    margin: 16px 0 0;
+    padding: 12px 16px;
+    border-radius: 6px;
+    text-align: left;
+    background: #f1f5fd;
+    border: 1px solid #c9d8f5;
+}
+
+.orboni-latepoint-status.is-bad {
+    background: #fdf3f1;
+    border-color: #f1cfc6;
+}
+
+.orboni-latepoint-status p {
+    margin: 0 0 8px;
+}
+
+.orboni-latepoint-status p:last-child {
+    margin-bottom: 0;
+}
+
+.orboni-latepoint-pay p {
+    margin: 0;
+}
