@@ -281,8 +281,13 @@ class Orboni_LatePoint_Plugin
         if ($said !== '' && in_array($state, ['open', 'expired'], true)) {
             $what = $said;
         }
+        // Released, and its time since booked by someone else or started: "Pay with crypto" could not bring it back.
+        if ($state === 'expired' && ! in_array($what, ['moving', 'held', 'checking'], true)) {
+            $why = Orboni_LatePoint_Checkout::why_not_again($order_id);
+            $what = $why !== '' ? $why : $what;
+        }
         $text = $texts[$what] ?? Orboni_LatePoint_Checkout::refusal($what, Orboni_LatePoint_Orders::currency($order_id));
-        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking'], true);
+        $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'checking', 'taken', 'past', 'cancelled'], true);
         $url = $payable ? self::pay_url($order_id) : '';
         $go = '';
         // Sent on only right after the booking form's own submit, and only when nothing else is to be said:

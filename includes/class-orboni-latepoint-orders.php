@@ -208,6 +208,9 @@ class Orboni_LatePoint_Orders
     /** @var array<int, string> orders another hand recorded a payment for in this request, by the processor's name */
     private static $paid_elsewhere = [];
 
+    /** @var array<int, bool> orders whose total an admin changed in this request */
+    private static $repriced = [];
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
@@ -432,6 +435,24 @@ class Orboni_LatePoint_Orders
         return round($full ? $balance : max(0.0, min($charge - $others, $balance)), 4);
     }
 
+    /** What is left to pay on the whole order, as a decimal: its total, less what other ways paid. */
+    public static function balance($order_id)
+    {
+        $order = self::order($order_id);
+        if (! $order) {
+            return 0.0;
+        }
+        $ours = (int) self::meta($order_id, self::META_TRANSACTION);
+        $others = 0.0;
+        foreach (self::transactions($order_id) as $transaction) {
+            if ((int) $transaction->id !== $ours) {
+                $others += (float) $transaction->amount;
+            }
+        }
+
+        return round(max(0.0, (float) $order->total - $others), 4);
+    }
+
     /** What is due, in the order currency's smallest unit. */
     public static function due_minor($order_id)
     {
@@ -639,6 +660,13 @@ class Orboni_LatePoint_Orders
         if (self::$changing || ! $order instanceof OsOrderModel || ! $old instanceof OsOrderModel) {
             return;
         }
+        if (abs((float) $order->total - (float) $old->total) > 0.00001 && self::ours((int) $order->id)) {
+            // Its price changed: once the request ends, a page asking more than is due now is replaced.
+            if (self::$later === [] && self::$paid_elsewhere === [] && self::$repriced === []) {
+                add_action('shutdown', [self::class, 'close_later'], 1);
+            }
+            self::$repriced[(int) $order->id] = true;
+        }
         if ((string) $order->status !== LATEPOINT_ORDER_STATUS_CANCELLED || (string) $old->status === LATEPOINT_ORDER_STATUS_CANCELLED) {
             return;
         }
@@ -726,10 +754,69 @@ class Orboni_LatePoint_Orders
         }
         // Once the request ends: LatePoint's order screen saves a transaction before it saves the order's
         // bookings again from the form, which would put back the statuses they had.
-        if (self::$later === [] && self::$paid_elsewhere === []) {
+        if (self::$later === [] && self::$paid_elsewhere === [] && self::$repriced === []) {
             add_action('shutdown', [self::class, 'close_later'], 1);
         }
         self::$paid_elsewhere[$order_id] = (string) $transaction->processor;
+    }
+
+    /**
+     * Less is due now than the order's open page asks (an admin lowered its
+     * price, or recorded part of it another way): a page for what is due is
+     * made in its place, and the one asking more is closed, so the customer
+     * never pays over without a word. Only a page nobody is paying yet: open,
+     * unpaid, not past its end, no coin picked (a transfer sent to a page
+     * Orboni has not seen yet would be held for review once it is closed);
+     * otherwise it is left, and a payment of more than is left to pay is
+     * recorded with a note and an email to send the difference back. Under
+     * the order's lock; when the customer's own request has it, looked at
+     * again on the order's next read.
+     */
+    private static function refit($order_id)
+    {
+        if (! self::ours($order_id) || ! self::waiting($order_id) || self::released($order_id)) {
+            return;
+        }
+        $asked = (int) self::meta($order_id, self::META_AMOUNT);
+        $due = self::due_minor($order_id);
+        if ($due <= 0 || $asked <= $due) {
+            return;
+        }
+        $lock = self::lock_name($order_id);
+        if (! Orboni_LatePoint_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        try {
+            $current = self::meta($order_id, self::META_SESSION);
+            $key = $current !== '' ? Orboni_LatePoint_Settings::key_for_session($current) : '';
+            $session = $key !== '' ? (new Orboni_LatePoint_Api($key))->get_session($current) : null;
+            if (! is_array($session) || ($session['status'] ?? '') !== 'open' || ($session['payment_status'] ?? '') !== 'unpaid'
+                || (int) ($session['expires_at'] ?? 0) <= time() || ! empty($session['payment'])) {
+                return;
+            }
+            $page = Orboni_LatePoint_Checkout::payment_page($order_id);
+            $currency = self::currency($order_id);
+            if (is_string($page)) {
+                self::note($order_id, sprintf(
+                    /* translators: 1: the amount due now, 2: the amount the old page asked, each with its currency */
+                    __('%1$s is due on this order now, less than the %2$s its payment page asked (its price was lowered, or part of it was paid another way): a page for %1$s was made in its place, and the old one closed. "Pay with crypto" on the booking\'s confirmation opens it.', 'orboni-for-latepoint'),
+                    Orboni_LatePoint_Settings::format_minor($due, $currency),
+                    Orboni_LatePoint_Settings::format_minor($asked, $currency)
+                ));
+            } elseif (is_wp_error($page) && in_array($page->get_error_code(), ['unavailable', 'busy', 'currency', 'minimum', 'minimum_usd', 'amount', 'later'], true)) {
+                self::note($order_id, sprintf(
+                    /* translators: 1: the amount due now, 2: the amount the open page asks, each with its currency, 3: why, e.g. "unavailable" */
+                    __('%1$s is due on this order now, less than the %2$s its payment page asks, but no page for %1$s could be made just now (%3$s: Orboni not reached or refusing it, no key of the order\'s mode saved, or the amount below what Orboni takes). The page asking %2$s stays open: if the customer pays it, the difference is noted and you are emailed to send it back.', 'orboni-for-latepoint'),
+                    Orboni_LatePoint_Settings::format_minor($due, $currency),
+                    Orboni_LatePoint_Settings::format_minor($asked, $currency),
+                    $page->get_error_code()
+                ));
+            }
+        } finally {
+            Orboni_LatePoint_Lock::release($lock);
+        }
     }
 
     /**
@@ -739,7 +826,13 @@ class Orboni_LatePoint_Orders
      */
     private static function paid_elsewhere($order_id, $processor)
     {
-        if (! self::ours($order_id) || in_array(self::step($order_id)[0], [self::PAYING, self::PAID, self::REFUSED_STEP], true) || self::due_minor($order_id) > 0) {
+        if (! self::ours($order_id) || in_array(self::step($order_id)[0], [self::PAYING, self::PAID, self::REFUSED_STEP], true)) {
+            return;
+        }
+        if (self::due_minor($order_id) > 0) {
+            // Part of it: the page is to ask what is left.
+            self::refit($order_id);
+
             return;
         }
         $order = self::order($order_id);
@@ -784,7 +877,7 @@ class Orboni_LatePoint_Orders
         if ($order_id <= 0) {
             return;
         }
-        if (self::$later === [] && self::$paid_elsewhere === []) {
+        if (self::$later === [] && self::$paid_elsewhere === [] && self::$repriced === []) {
             add_action('shutdown', [self::class, 'close_later'], 1);
         }
         $record = self::$later[$order_id]['record'] ?? self::record($order_id);
@@ -818,6 +911,17 @@ class Orboni_LatePoint_Orders
                 self::paid_elsewhere((int) $order_id, $processor);
             } catch (Throwable $e) {
                 Orboni_LatePoint_Log::error(sprintf('Order %d, paid another way: %s', (int) $order_id, $e->getMessage()));
+            }
+        }
+        $repriced = self::$repriced;
+        self::$repriced = [];
+        foreach (array_keys($repriced) as $order_id) {
+            if (! isset($paid[$order_id])) {
+                try {
+                    self::refit((int) $order_id);
+                } catch (Throwable $e) {
+                    Orboni_LatePoint_Log::error(sprintf('Order %d, its price changed: %s', (int) $order_id, $e->getMessage()));
+                }
             }
         }
         $todo = self::$later;
@@ -1069,6 +1173,7 @@ class Orboni_LatePoint_Orders
 
         self::read_back($order_id);
         self::release_stale($order_id);
+        self::refit($order_id);
     }
 
     /**
@@ -1190,6 +1295,43 @@ class Orboni_LatePoint_Orders
     private static function state(array $session)
     {
         return ($session['status'] ?? '').':'.($session['payment_status'] ?? '');
+    }
+
+    /**
+     * The order's pages as last read, with `$session` as it reads now: what
+     * a step taken inside apply() judges by, before that page's new state is
+     * kept (a transfer that vanished takes a page from processing, held or
+     * part paid back to unpaid).
+     *
+     * @param  array<string, mixed>|null  $session
+     * @return array<string, string>
+     */
+    private static function states_now($order_id, $session = null)
+    {
+        $states = self::states($order_id);
+        if (is_array($session) && isset($session['id'])) {
+            $states[(string) $session['id']] = self::state($session);
+        }
+
+        return $states;
+    }
+
+    /**
+     * Money on one of these pages that is not this plugin's to let go: on its
+     * way, held for review, part paid (open or closed), or paid.
+     *
+     * @param  array<string, string>  $states
+     */
+    private static function money_waits(array $states)
+    {
+        foreach ($states as $state) {
+            $payment = (string) (explode(':', (string) $state, 2)[1] ?? '');
+            if (in_array($payment, ['processing', 'held', 'paid', 'partially_paid'], true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @param  array<string, mixed>  $session */
@@ -1573,8 +1715,12 @@ class Orboni_LatePoint_Orders
                 return;
         }
 
-        if ($status === 'expired' && $payment === 'unpaid' && self::meta($order_id, self::META_SESSION) === (string) $session['id']) {
-            self::release($order_id);
+        // The current page ran out unpaid; or an older page whose money held the release back
+        // has none now, while the current one ran out unpaid before.
+        $current = self::meta($order_id, self::META_SESSION);
+        if ($status === 'expired' && $payment === 'unpaid'
+            && ($current === (string) $session['id'] || (self::states_now($order_id, $session)[$current] ?? '') === 'expired:unpaid')) {
+            self::release($order_id, '', $session);
         }
     }
 
@@ -1586,9 +1732,9 @@ class Orboni_LatePoint_Orders
      * brings them back while their time is still free ({@see give()}); so
      * does the customer's "Pay with crypto".
      */
-    private static function release($order_id, $why = '')
+    private static function release($order_id, $why = '', $session = null)
     {
-        if (self::on_its_way($order_id) || self::part_paid_closed($order_id) || self::held($order_id) || self::unfinished($order_id) || self::released($order_id)) {
+        if (self::unfinished($order_id) || self::released($order_id) || self::money_waits(self::states_now($order_id, $session))) {
             return;
         }
         $marks = self::booking_marks($order_id);
@@ -1684,6 +1830,20 @@ class Orboni_LatePoint_Orders
         $asked_in = strtoupper((string) ($session['currency'] ?? ''));
         $due = self::due_minor($order_id);
         if ($asked_in === $currency && $asked >= $due && $due > 0) {
+            // Over what is left to pay on the whole order, not a deposit's part of it.
+            $left = Orboni_LatePoint_Settings::minor(self::balance($order_id), $currency);
+            if ($asked > $left && $new) {
+                $text = sprintf(
+                    /* translators: 1: the amount the page asked, 2: what was left to pay, 3: the difference, each with its currency */
+                    __('Orboni completed a payment of %1$s, but only %2$s was left to pay on this order when it arrived (its price was lowered, or part of it was paid another way). It was recorded, and the order is paid: send the %3$s paid over back to the customer from your wallet.', 'orboni-for-latepoint'),
+                    Orboni_LatePoint_Settings::format_minor($asked, $asked_in),
+                    Orboni_LatePoint_Settings::format_minor($left, $currency),
+                    Orboni_LatePoint_Settings::format_minor($asked - $left, $currency)
+                );
+                self::note($order_id, $text);
+                self::alert($order_id, 'over', $text);
+            }
+
             return true;
         }
 
@@ -2177,23 +2337,71 @@ class Orboni_LatePoint_Orders
         self::payment_status($order_id);
         self::draft_invoices($order_id);
 
+        // Another payment still counts for the order (a transaction of another way, or another of its
+        // pages paid as well): its bookings are not this reversal's alone to cancel. The site settles it.
+        $order = self::order($order_id);
+        $others = $order ? (float) $order->get_total_amount_paid_from_transactions() : 0.0;
+        $also = [];
+        foreach (self::states_now($order_id, $session) as $id => $state) {
+            if ($state === 'complete:paid' && (string) $id !== (string) $session['id']) {
+                $also[] = (string) $id;
+            }
+        }
+        $covered = $others > 0 || $also !== [];
+
         $marks = self::booking_marks($order_id);
         $started = [];
+        $cancelled = [];
         foreach (self::bookings($order_id) as $booking) {
             $mark = self::mark_of($marks, $booking);
             if (strpos($mark, 'granted:') !== 0 || (string) $booking->status !== substr($mark, 8)) {
                 continue;
             }
             $start = self::moment($booking);
-            if ($start !== false && $start > time()) {
+            if (! $covered && $start !== false && $start > time()) {
                 self::move($order_id, $marks, $booking, 'reversed', self::CANCELLED);
+                $cancelled[] = (string) $booking->booking_code;
             } else {
                 $marks[(string) (int) $booking->id] = 'kept';
                 self::set_booking_marks($order_id, $marks);
-                $started[] = (string) $booking->booking_code;
+                if (! $covered) {
+                    $started[] = (string) $booking->booking_code;
+                }
             }
         }
-        self::close_order($order_id, 'reversed');
+        if ($covered) {
+            $text = sprintf(
+                /* translators: 1: Orboni session id, 2: what other payments count for the order, e.g. "20.00 USD paid another way" */
+                __('The money of payment page %1$s left the chain, but the order has another payment (%2$s), so its bookings were left as they are and the order open. Settle the difference with the customer.', 'orboni-for-latepoint'),
+                (string) $session['id'],
+                implode('; ', array_filter([
+                    $others > 0 ? sprintf(
+                        /* translators: %s: an amount with the site's currency symbol */
+                        __('%s paid another way', 'orboni-for-latepoint'),
+                        OsMoneyHelper::format_price($others, true, false)
+                    ) : '',
+                    $also !== [] ? sprintf(
+                        /* translators: %s: Orboni session ids */
+                        __('page %s paid as well', 'orboni-for-latepoint'),
+                        implode(', ', $also)
+                    ) : '',
+                ]))
+            );
+            self::note($order_id, $text);
+            self::alert($order_id, 'reversed_kept', $text);
+        } else {
+            self::close_order($order_id, 'reversed');
+        }
+        if ($cancelled !== []) {
+            $text = sprintf(
+                /* translators: 1: the order's confirmation code, 2: the bookings' codes, e.g. "AB12CD3" */
+                __('The money that paid order #%1$s left the chain (a reorganisation or a double spend): its booking %2$s, not started yet, was cancelled, so its time is free again. A payment that arrives again brings it back while its time is free; otherwise tell the customer.', 'orboni-for-latepoint'),
+                self::code($order_id),
+                implode(', ', $cancelled)
+            );
+            self::note($order_id, $text);
+            self::alert($order_id, 'reversed_cancelled', $text);
+        }
         if ($started !== []) {
             $text = sprintf(
                 /* translators: %s: the bookings' codes, e.g. "AB12CD3" */
@@ -2278,7 +2486,7 @@ class Orboni_LatePoint_Orders
                 if ($step !== self::REVERSING) {
                     self::note($order_id, sprintf(
                         /* translators: %s: the amount still counted as received, with its currency */
-                        __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. Its transaction is marked Failed, and its bookings that have not started are cancelled, until the Orboni dashboard shows it paid again. The notifications sent when it was paid are not undone.', 'orboni-for-latepoint'),
+                        __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. Its transaction is deleted, and its bookings that have not started are cancelled unless another payment of the order covers part of it, until the Orboni dashboard shows it paid again. The notifications sent when it was paid are not undone.', 'orboni-for-latepoint'),
                         self::money($session, 'amount_received')
                     ));
                     Orboni_LatePoint_Log::error(sprintf('Order %d: reversed on session %s.', $order_id, $id));

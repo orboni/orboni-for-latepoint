@@ -103,7 +103,7 @@ class Orboni_LatePoint_Checkout
             return self::refused('busy');
         }
         if (self::open_holds() >= self::limits()['open']) {
-            return self::refused('open');
+            return self::refused('holding');
         }
         $attempt = (int) ($kept['attempt'] ?? 0) + 1;
         $api = new Orboni_LatePoint_Api($key);
@@ -132,6 +132,7 @@ class Orboni_LatePoint_Checkout
             'currency' => $currency,
             'amount' => $amount,
             'visitor' => self::visitor(),
+            'locale' => (string) $body['locale'],
         ];
         // Saved before the customer sees the page: a page the intent does not know would be nobody's.
         self::keep_intent_data($intent, $data);
@@ -244,7 +245,7 @@ class Orboni_LatePoint_Checkout
                 return self::refused($why);
             }
             if (self::open_holds() >= self::limits()['open']) {
-                return self::refused('open');
+                return self::refused('holding');
             }
         }
 
@@ -316,13 +317,19 @@ class Orboni_LatePoint_Checkout
         exit;
     }
 
-    /** Why an order this plugin released cannot get its bookings back now ("taken", "past"), or ''. */
+    /** For the booking's confirmation: why "Pay with crypto" cannot bring the released order's bookings back now, or ''. */
+    public static function why_not_again($order_id)
+    {
+        return Orboni_LatePoint_Orders::released($order_id) ? self::revivable($order_id) : '';
+    }
+
+    /** Why an order this plugin released (its page ran out, or its money left the chain) cannot get its bookings back now ("taken", "past"), or ''. */
     private static function revivable($order_id)
     {
         $marks = Orboni_LatePoint_Orders::booking_marks($order_id);
         $any = false;
         foreach (Orboni_LatePoint_Orders::bookings($order_id) as $booking) {
-            if (Orboni_LatePoint_Orders::mark_of($marks, $booking) !== 'released' || (string) $booking->status !== Orboni_LatePoint_Orders::CANCELLED) {
+            if (! in_array(Orboni_LatePoint_Orders::mark_of($marks, $booking), ['released', 'reversed'], true) || (string) $booking->status !== Orboni_LatePoint_Orders::CANCELLED) {
                 continue;
             }
             $any = true;
@@ -461,8 +468,11 @@ class Orboni_LatePoint_Checkout
         Orboni_LatePoint_Orders::set_meta($order_id, Orboni_LatePoint_Orders::META_ATTEMPT, (string) $attempt);
         Orboni_LatePoint_Orders::set_meta($order_id, Orboni_LatePoint_Orders::META_EXPIRES, (string) $expires);
         Orboni_LatePoint_Orders::note($order_id, sprintf(
-            /* translators: 1: Orboni checkout session id, 2: the amount, with its currency */
-            __('Customer sent to the Orboni payment page (session %1$s, %2$s).', 'orboni-for-latepoint'),
+            $limited
+                /* translators: 1: Orboni checkout session id, 2: the amount, with its currency */
+                ? __('Customer sent to the Orboni payment page (session %1$s, %2$s).', 'orboni-for-latepoint')
+                /* translators: 1: Orboni checkout session id, 2: the amount, with its currency */
+                : __('A new Orboni payment page was made for the order (session %1$s, %2$s).', 'orboni-for-latepoint'),
             $session['id'],
             Orboni_LatePoint_Settings::format_minor($amount, $currency)
         ));
@@ -470,7 +480,10 @@ class Orboni_LatePoint_Checkout
         if ($changed) {
             self::close_replaced($order_id, $current);
         }
-        Orboni_LatePoint_Orders::set_meta($order_id, Orboni_LatePoint_Orders::META_VISITOR, self::visitor());
+        if ($limited) {
+            // The customer's own: a page an admin's change makes does not count as theirs.
+            Orboni_LatePoint_Orders::set_meta($order_id, Orboni_LatePoint_Orders::META_VISITOR, self::visitor());
+        }
 
         Orboni_LatePoint_Log::info(sprintf('Order %d: session %s for %s.', $order_id, $session['id'], Orboni_LatePoint_Settings::format_minor($amount, $currency)));
 
@@ -558,7 +571,11 @@ class Orboni_LatePoint_Checkout
         $customer = $intent->customer_id ? new OsCustomerModel((int) $intent->customer_id) : null;
         $email = $customer && ! $customer->is_new_record() ? trim((string) $customer->email, " \t\n\r\0\x0B") : '';
         $user = $customer && ! $customer->is_new_record() && (int) $customer->wordpress_user_id > 0 ? get_userdata((int) $customer->wordpress_user_id) : false;
-        $locale = $user instanceof WP_User ? get_user_locale($user) : determine_locale();
+        // The language the page was first made in, kept with the intent: a page an admin's change makes
+        // later (LatePoint's routes run in the admin, in the admin's own language) is in the customer's.
+        $kept = self::intent_data($intent);
+        $locale = is_string($kept['locale'] ?? null) && $kept['locale'] !== '' ? $kept['locale']
+            : ($user instanceof WP_User ? get_user_locale($user) : get_locale());
         $items = self::items($intent);
         $site = wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES);
 
@@ -839,7 +856,7 @@ class Orboni_LatePoint_Checkout
             case 'busy':
                 return __('Too many crypto payments from your connection just now. Please wait a few minutes and try again.', 'orboni-for-latepoint');
 
-            case 'open':
+            case 'holding':
                 return __('You already have crypto bookings waiting for payment. Please pay one of them, or wait until its payment page runs out, before booking another with crypto.', 'orboni-for-latepoint');
 
             case 'later':
