@@ -216,6 +216,10 @@ class Orboni_LatePoint_Admin
         $states = Orboni_LatePoint_Orders::states($order_id);
         $mode = Orboni_LatePoint_Orders::mode($order_id); ?>
 		<div class="orboni-latepoint-order">
+			<?php
+            // The order's step as this screen shows it: its save then tells a stale screen from a change made on purpose.
+            $orboni_step = Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_STEP); ?>
+			<input type="hidden" name="<?php echo esc_attr(Orboni_LatePoint_Orders::SHOWN_FIELD); ?>" value="<?php echo esc_attr($orboni_step !== '' ? $orboni_step : '-'); ?>">
 			<div class="os-form-sub-header"><h3><?php esc_html_e('Crypto payment (Orboni)', 'orboni-for-latepoint'); ?></h3></div>
 			<p>
 				<?php

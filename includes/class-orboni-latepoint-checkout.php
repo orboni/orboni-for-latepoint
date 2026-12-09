@@ -89,7 +89,8 @@ class Orboni_LatePoint_Checkout
 
                 return self::refused('unavailable');
             }
-            if (($kept['priced'] ?? '') === $priced && ($kept['mode'] ?? '') === $mode && self::reusable($previous)
+            // Open with more than five minutes left, or with a coin chosen on it (the customer may be paying it), whatever time it has left.
+            if (($kept['priced'] ?? '') === $priced && ($kept['mode'] ?? '') === $mode && (self::reusable($previous) || self::picked($previous))
                 && (string) ($previous['client_reference_id'] ?? '') === (string) (int) $intent->id) {
                 self::$made[(int) $intent->id] = $kept + ['url' => (string) $previous['url'], 'new' => false];
                 Orboni_LatePoint_Log::info(sprintf('Intent %d: session %s reused.', (int) $intent->id, $existing));
@@ -136,8 +137,10 @@ class Orboni_LatePoint_Checkout
         ];
         // Saved before the customer sees the page: a page the intent does not know would be nobody's.
         self::keep_intent_data($intent, $data);
-        // The page the earlier try made, with nothing paid on it, is closed: only the new one waits.
+        // The page the earlier try made, which nobody may be paying (nothing paid, within its time, no coin chosen), is
+        // closed: only the new one waits.
         if (is_array($previous) && ($previous['status'] ?? '') === 'open' && ($previous['payment_status'] ?? '') === 'unpaid'
+            && (int) ($previous['expires_at'] ?? 0) > time() && array_key_exists('payment', $previous) && $previous['payment'] === null
             && (string) ($previous['client_reference_id'] ?? '') === (string) (int) $intent->id
             && (string) (((array) ($previous['metadata'] ?? []))['latepoint_site'] ?? '') === Orboni_LatePoint_Settings::site_key()) {
             $closed = (new Orboni_LatePoint_Api(Orboni_LatePoint_Settings::key_for_session($existing), true))->expire_session($existing);
@@ -384,6 +387,19 @@ class Orboni_LatePoint_Checkout
     }
 
     /**
+     * Open with nothing paid and a coin chosen on it, with its page: the
+     * customer may be paying it, so it is opened again however little time
+     * it has left, never replaced by a second page beside it.
+     *
+     * @param  mixed  $session
+     */
+    private static function picked($session)
+    {
+        return is_array($session) && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && ! empty($session['payment']) && is_string($session['url'] ?? null);
+    }
+
+    /**
      * A session the customer can still pay on: open, with its page, and more
      * than REUSE_MIN_SECONDS before it runs out.
      *
@@ -416,6 +432,14 @@ class Orboni_LatePoint_Checkout
         if (self::reusable($current) && Orboni_LatePoint_Orders::belongs($order_id, $current) && Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_AMOUNT) === $priced
             && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
             Orboni_LatePoint_Log::info(sprintf('Order %d: session %s reused.', $order_id, $current['id']));
+
+            return $current['url'];
+        }
+        // A coin chosen on it, for the same amount and details: the customer may be paying it. Opened again whatever
+        // time it has left: a second page beside it would take a payment of its own.
+        if (self::picked($current) && Orboni_LatePoint_Orders::picking($order_id, $current) && Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_AMOUNT) === $priced
+            && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
+            Orboni_LatePoint_Log::info(sprintf('Order %d: session %s, with a coin chosen on it, opened again.', $order_id, $current['id']));
 
             return $current['url'];
         }
@@ -525,15 +549,17 @@ class Orboni_LatePoint_Checkout
 
     /**
      * The page a new one replaced because the order's amount or its
-     * customer's details changed, closed when it is open with nothing paid
-     * on it and this site's: the customer pays the new amount, from the
-     * corrected details, on the new one only.
+     * customer's details changed, closed while nobody may be paying it
+     * (this site's, open, nothing paid, within its time, no coin chosen):
+     * the customer pays the new amount, from the corrected details, on the
+     * new one only. One with a coin chosen is left open: a payment that
+     * arrives on it is said ("paid as well", or not covering what is due).
      *
      * @param  mixed  $previous  the page current before, as read
      */
     private static function close_replaced($order_id, $previous)
     {
-        if (! is_array($previous) || ($previous['status'] ?? '') !== 'open' || ($previous['payment_status'] ?? '') !== 'unpaid' || ! Orboni_LatePoint_Orders::belongs($order_id, $previous)) {
+        if (! Orboni_LatePoint_Orders::untouched($order_id, $previous)) {
             return;
         }
         $previous_key = Orboni_LatePoint_Settings::key_for_session((string) $previous['id']);

@@ -105,6 +105,8 @@ class Orboni_LatePoint_Webhook
             return self::answer(503, 'not_configured');
         }
 
+        // Nothing more is asked of Orboni in this answer's time: a paid order's other pages are closed a minute on.
+        Orboni_LatePoint_Orders::answering();
         // What the site prints while the order changes is held back: it would go out
         // before this answer's status, and a 503 sent as a 200 is a retry lost.
         ob_start();
