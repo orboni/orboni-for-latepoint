@@ -74,6 +74,12 @@ class Orboni_LatePoint_Orders
      */
     public const META_STEP = '_orboni_step';
 
+    /**
+     * When the order reached its step: one round of it (paid, taken back,
+     * paid again) told from the next, though the step reads the same.
+     */
+    public const META_STEP_AT = '_orboni_step_at';
+
     /** The webhook events already taken, as JSON, so a retry or a replay adds nothing twice. */
     public const META_EVENTS = '_orboni_events';
 
@@ -131,11 +137,18 @@ class Orboni_LatePoint_Orders
     public const META_AGAIN = '_orboni_again';
 
     /**
-     * A paid order's other pages, still to be closed: kept ("<time> <token>")
-     * while a webhook's request, or one that could not have the order's lock,
+     * A paid order's other pages, still to be closed: kept ("<time> <token>
+     * <pages not read or closed> <pages> <round>", {@see keep_close()}) while
+     * a webhook's request, or one that could not have the order's lock,
      * leaves the close to {@see CLOSE_HOOK} or the order's next read-back.
      */
     public const META_CLOSE = '_orboni_close';
+
+    /** The pages read open past their time, with the end kept for each (JSON): when it really ran out ({@see keep_end()}). */
+    public const META_ENDS = '_orboni_ends';
+
+    /** The pages paid in full while the order did not wait for them ({@see left_alone()}), as JSON: never "short". */
+    public const META_ALONE = '_orboni_alone';
 
     /** The pages the back link left open for the coin chosen on them, said once each (JSON). */
     public const META_SPARED = '_orboni_spared';
@@ -245,6 +258,12 @@ class Orboni_LatePoint_Orders
 
     /** @var array<int, true> paid orders whose other pages are closed once this request's answer is sent */
     private static $paid_closes = [];
+
+    /** @var array<int, array<string, mixed>|string> by order, the page that kept its bookings from being released in this request ({@see coin_page()}) */
+    private static $holder = [];
+
+    /** @var array<string, int> ends known in this request beyond the order's meta: pages found run out after they were read open past their time ({@see ran_out_now()}), and a deleted order's ends kept ({@see close_pages()}) */
+    private static $ran_out = [];
 
     /** @var bool */
     private static $hooked = false;
@@ -669,6 +688,25 @@ class Orboni_LatePoint_Orders
         return true;
     }
 
+    /** True the first time only, for a note written once an order (kept among the reasons, emailing nobody). */
+    private static function once($order_id, $key)
+    {
+        if (self::alerted($order_id, $key) || ! self::order($order_id)) {
+            return false;
+        }
+        $alerted = array_values(array_filter(self::json_meta($order_id, self::META_ALERTED), 'is_string'));
+        $alerted[] = (string) $key;
+        self::set_list($order_id, self::META_ALERTED, $alerted);
+
+        return true;
+    }
+
+    /** The order's round, for an email said once a round ({@see META_STEP_AT}). */
+    private static function round($order_id)
+    {
+        return self::meta($order_id, self::META_STEP_AT);
+    }
+
     /**
      * The session is this order's (its id among the order's pages, its intent
      * as its reference) but names another site: this site's address changed
@@ -748,8 +786,8 @@ class Orboni_LatePoint_Orders
             }
             $now = (string) OsBookingHelper::get_nice_status_name((string) $booking->status);
             $was = (string) OsBookingHelper::get_nice_status_name((string) $old->status);
-            $shown = self::shown();
-            if ($shown !== null && $shown !== self::meta($order_id, self::META_STEP)) {
+            $shown = self::shown($order_id);
+            if ($shown !== null && $shown !== self::step_mark($order_id)) {
                 $text = sprintf(
                     /* translators: 1: the booking's code, 2: Orboni checkout session id, 3: the booking's new status, e.g. "Payment Pending", 4: the status crypto gave it, e.g. "Approved" */
                     __('Booking %1$s was paid with crypto (Orboni payment page %2$s), and has just been set to %3$s by its order\'s screen, which was opened before the payment was recorded and saved after it: it saved the status the booking had then. If that was not meant, set it back to %4$s.', 'orboni-for-latepoint'),
@@ -759,7 +797,8 @@ class Orboni_LatePoint_Orders
                     $was
                 );
                 self::note($order_id, $text);
-                self::alert($order_id, 'set_back:'.(int) $booking->id.':'.(string) $booking->status, $text);
+                // Once a booking, status and round: a stale save after the booking was paid again is emailed too.
+                self::alert($order_id, 'set_back:'.(int) $booking->id.':'.(string) $booking->status.':'.self::round($order_id), $text);
             } elseif ($shown !== null) {
                 self::note($order_id, sprintf(
                     /* translators: 1: the booking's code, 2: Orboni checkout session id, 3: the booking's new status, e.g. "Pending Approval" */
@@ -784,13 +823,32 @@ class Orboni_LatePoint_Orders
     }
 
     /**
-     * The order's step its screen showed when it was opened, as LatePoint's
-     * own save of that screen posts it (its form serialized as `params`);
-     * null outside that save, or from a screen that did not carry it.
+     * The order's step and when it was reached ("<step>|<when>"): a round
+     * of it told from the next, though the step reads the same (paid, taken
+     * back, paid again on the same page).
+     */
+    public static function step_mark($order_id)
+    {
+        return self::meta($order_id, self::META_STEP).'|'.self::meta($order_id, self::META_STEP_AT);
+    }
+
+    /** What the order's screen carries ({@see SHOWN_FIELD}): "<order>|<step>|<when>", the step "-" before there is one. */
+    public static function shown_value($order_id)
+    {
+        $step = self::meta($order_id, self::META_STEP);
+
+        return (int) $order_id.'|'.($step !== '' ? $step : '-').'|'.self::meta($order_id, self::META_STEP_AT);
+    }
+
+    /**
+     * The order's step its screen showed when it was opened, and when it was
+     * reached ({@see step_mark()}), as LatePoint's own save of that screen
+     * posts it (its form serialized as `params`); null outside that save,
+     * from a screen that did not carry it, or from another order's.
      *
      * @return string|null
      */
-    private static function shown()
+    private static function shown($order_id)
     {
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- read inside LatePoint's own save of the order's screen, which checked its nonce first.
         $route = isset($_POST['route_name']) && is_string($_POST['route_name']) ? sanitize_key(wp_unslash($_POST['route_name'])) : '';
@@ -804,9 +862,12 @@ class Orboni_LatePoint_Orders
         if (! isset($params[self::SHOWN_FIELD]) || ! is_string($params[self::SHOWN_FIELD])) {
             return null;
         }
-        $shown = sanitize_text_field($params[self::SHOWN_FIELD]);
+        $parts = explode('|', sanitize_text_field($params[self::SHOWN_FIELD]), 3);
+        if (count($parts) !== 3 || (int) $parts[0] !== (int) $order_id) {
+            return null;
+        }
 
-        return $shown === '-' ? '' : $shown;
+        return ($parts[1] === '-' ? '' : $parts[1]).'|'.$parts[2];
     }
 
     /**
@@ -999,8 +1060,24 @@ class Orboni_LatePoint_Orders
                 || (int) ($session['expires_at'] ?? 0) <= time() || ! empty($session['payment'])) {
                 return;
             }
-            $page = Orboni_LatePoint_Checkout::payment_page($order_id);
             $currency = self::currency($order_id);
+            // A coin chosen on another of its pages still open: the customer may be paying there, so no page is made
+            // beside it (one that could not be read may be so: looked at again by the next read). Said once a page.
+            $coin = self::picking_page($order_id);
+            if ($coin !== null) {
+                if (is_array($coin) && self::once($order_id, 'refit_coin:'.(string) $coin['id'])) {
+                    self::note($order_id, sprintf(
+                        /* translators: 1: the amount due now, 2: the amount the open page asks, each with its currency, 3: Orboni checkout session id */
+                        __('%1$s is due on this order now, less than the %2$s its payment page asks, but a coin was chosen on its Orboni payment page %3$s, still open, so no page for %1$s was made: the customer may be paying that one. If they pay more than is due, the difference is noted and you are emailed to send it back.', 'orboni-for-latepoint'),
+                        Orboni_LatePoint_Settings::format_minor($due, $currency),
+                        Orboni_LatePoint_Settings::format_minor($asked, $currency),
+                        (string) $coin['id']
+                    ));
+                }
+
+                return;
+            }
+            $page = Orboni_LatePoint_Checkout::payment_page($order_id);
             if (is_string($page)) {
                 self::note($order_id, sprintf(
                     /* translators: 1: the amount due now, 2: the amount the old page asked, each with its currency */
@@ -1101,6 +1178,8 @@ class Orboni_LatePoint_Orders
             'sessions' => self::sessions($order_id),
             'states' => self::states($order_id),
             'expires' => (int) self::meta($order_id, self::META_EXPIRES),
+            // The ends kept for pages read open past their time ({@see keep_end()}): a deleted order's meta is gone by then.
+            'ends' => self::json_meta($order_id, self::META_ENDS),
             'intent' => self::meta($order_id, self::META_INTENT),
             'deleting' => [],
             'gone' => false,
@@ -1262,16 +1341,29 @@ class Orboni_LatePoint_Orders
                 continue;
             }
             $failed = [];
+            $kept = false;
             try {
-                $failed = self::close_what($order_id);
+                // A close kept before (by a webhook, or a request that found the order busy): the pages its try could not
+                // read or close are not noted again, and it is taken off, by its own value, once nothing is left.
+                $before = self::meta($order_id, self::META_CLOSE);
+                $failed = self::close_what($order_id, self::failed_before($before));
+                if ($failed === [] && $before !== '' && self::meta($order_id, self::META_CLOSE) === $before) {
+                    self::set_meta($order_id, self::META_CLOSE, '');
+                }
             } catch (Throwable $e) {
                 Orboni_LatePoint_Log::error(sprintf('Order %d: its other pages were not closed: %s', $order_id, $e->getMessage()));
                 $failed = ['*'];
+            }
+            try {
+                // A page Orboni could not be asked about, or would not close: kept for the order's next read-back,
+                // under the lock still held.
+                $kept = $failed !== [] && self::keep_close($order_id, $failed);
+            } catch (Throwable $e) {
+                Orboni_LatePoint_Log::error(sprintf('Order %d: its other pages to close could not be kept: %s', $order_id, $e->getMessage()));
             } finally {
                 Orboni_LatePoint_Lock::release($lock);
             }
-            // A page Orboni could not be asked about, or would not close: kept for the order's next read-back.
-            if ($failed !== [] && self::keep_close($order_id, $failed)) {
+            if ($kept) {
                 self::check_again($order_id);
             }
         }
@@ -1301,15 +1393,36 @@ class Orboni_LatePoint_Orders
 
     /**
      * The close kept on the order, so the queued event or a read-back does
-     * it; read back, and a refusal logged. With the pages a try could not
-     * read or close, whose notes are then not written again.
+     * it; read back, and a refusal logged. Kept as "<when first kept> <token>
+     * <pages a try could not read or close> <pages> <round>": the pages it is
+     * for are those the order had when it was paid (its round,
+     * {@see META_STEP_AT}), so a page made later is never closed by it; paid
+     * again since (in full again after its money left the chain), the pages
+     * of now are added. Those an earlier try could not read or close keep
+     * their notes from being written again.
      *
      * @param  list<string>  $failed
+     * @param  list<string>|null  $pages
      * @return bool whether it was kept
      */
-    private static function keep_close($order_id, array $failed = [])
+    private static function keep_close($order_id, array $failed = [], $pages = null)
     {
-        $value = time().' '.wp_generate_password(12, false).($failed !== [] ? ' '.implode(',', $failed) : '');
+        $before = self::meta($order_id, self::META_CLOSE);
+        $round = self::round($order_id);
+        // One kept by 1.0.2 names no pages: all of the order's are its, as it closed them.
+        $legacy = $before !== '' && self::legacy_close($before);
+        // The same payment as the close kept before (no step reached since): its pages, and when it was first kept.
+        $same = $before !== '' && ! $legacy && self::kept_round($before) === $round;
+        if ($failed === []) {
+            // A newer close keeps the pages an earlier try could not read or close, so their notes are not written again.
+            $failed = self::failed_before($before);
+        }
+        if ($pages === null) {
+            $pages = array_values(array_unique(array_merge($before !== '' ? self::kept_pages($before) : [], $same ? [] : self::closable($order_id))));
+        }
+        $first = $same || $legacy ? (int) explode(' ', $before)[0] : 0;
+        $value = ($first > 0 ? $first : time()).' '.wp_generate_password(12, false).' '.($failed !== [] ? implode(',', $failed) : '-')
+            .' '.($pages !== [] ? implode(',', $pages) : '-').' '.($round !== '' ? $round : '-');
         try {
             self::set_meta($order_id, self::META_CLOSE, $value);
             $kept = self::meta($order_id, self::META_CLOSE) === $value;
@@ -1381,8 +1494,17 @@ class Orboni_LatePoint_Orders
         $failed = false;
         try {
             $kept = self::meta($order_id, self::META_CLOSE);
-            if ($kept !== '') {
-                $left = self::close_what($order_id, self::failed_before($kept));
+            // One kept by 1.0.2 ("<time> <token> <failed>", no pages, no round) runs as 1.0.2 ran it: every page that
+            // nobody may be paying, while the order is paid.
+            $legacy = $kept !== '' && self::legacy_close($kept);
+            if ($kept !== '' && ! $legacy && self::kept_round($kept) !== self::round($order_id)) {
+                // The order reached another step since (its money left the chain, say) and kept no close of its own:
+                // this one was for a payment that no longer stands.
+                self::set_meta($order_id, self::META_CLOSE, '');
+                Orboni_LatePoint_Log::info(sprintf('Order %d: its pages kept to close were left open: the payment they were kept for no longer stands.', $order_id));
+            } elseif ($kept !== '') {
+                // Only the pages it was kept for, while the order is still paid, as they are now.
+                $left = self::close_what($order_id, self::failed_before($kept), $legacy ? null : self::kept_pages($kept));
                 if (self::meta($order_id, self::META_CLOSE) === $kept) {
                     if ($left === []) {
                         self::set_meta($order_id, self::META_CLOSE, '');
@@ -1406,9 +1528,31 @@ class Orboni_LatePoint_Orders
     /** The pages an earlier try of a kept close could not read or close ({@see keep_close()}). @return list<string> */
     private static function failed_before($kept)
     {
-        $parts = explode(' ', (string) $kept, 3);
+        $parts = explode(' ', (string) $kept);
 
-        return isset($parts[2]) && $parts[2] !== '' ? explode(',', $parts[2]) : [];
+        return isset($parts[2]) && $parts[2] !== '' && $parts[2] !== '-' ? explode(',', $parts[2]) : [];
+    }
+
+    /** The pages a kept close is for, as they were when it was kept ({@see keep_close()}). @return list<string> */
+    private static function kept_pages($kept)
+    {
+        $parts = explode(' ', (string) $kept);
+
+        return isset($parts[3]) && $parts[3] !== '' && $parts[3] !== '-' ? explode(',', $parts[3]) : [];
+    }
+
+    /** A close kept by 1.0.2: "<time> <token> <failed>", with no pages and no round. */
+    private static function legacy_close($kept)
+    {
+        return count(explode(' ', (string) $kept)) < 5;
+    }
+
+    /** The order's round ({@see META_STEP_AT}) when a close was kept ({@see keep_close()}): '' when there was none. */
+    private static function kept_round($kept)
+    {
+        $parts = explode(' ', (string) $kept);
+
+        return isset($parts[4]) && $parts[4] !== '-' ? $parts[4] : '';
     }
 
     /**
@@ -1421,15 +1565,19 @@ class Orboni_LatePoint_Orders
      * again; one whose mode's key is no longer saved is not.
      *
      * @param  list<string>  $said
+     * @param  list<string>|null  $only  a kept close's pages: those alone
      * @return list<string> the pages to try again
      */
-    private static function close_what($order_id, array $said = [])
+    private static function close_what($order_id, array $said = [], $only = null)
     {
         $failed = [];
         if (! self::ours($order_id) || self::waiting($order_id) || self::unfinished($order_id)) {
             return $failed;
         }
         foreach (self::closable($order_id) as $id) {
+            if (is_array($only) && ! in_array($id, $only, true)) {
+                continue;
+            }
             $key = Orboni_LatePoint_Settings::key_for_session($id);
             $api = new Orboni_LatePoint_Api($key, true);
             $session = $key !== '' ? $api->get_session($id) : new WP_Error('orboni_no_key', 'No secret key of the page\'s mode is saved.');
@@ -1437,7 +1585,8 @@ class Orboni_LatePoint_Orders
                 if ($key !== '' && ! Orboni_LatePoint_Checkout::not_found($session)) {
                     $failed[] = $id;
                 }
-                if (! Orboni_LatePoint_Checkout::not_found($session) && ! in_array($id, $said, true)) {
+                // Once a page: one whose key is gone is never tried again, and its note would come with every close.
+                if (! Orboni_LatePoint_Checkout::not_found($session) && ! in_array($id, $said, true) && ($key !== '' || self::once($order_id, 'keyless_close:'.$id))) {
                     Orboni_LatePoint_Log::error(sprintf('Order %d: session %s could not be read to close it: %s', $order_id, $id, $session->get_error_message()));
                     self::note($order_id, sprintf(
                         $key !== ''
@@ -1539,9 +1688,17 @@ class Orboni_LatePoint_Orders
                 return ['unavailable', null];
             }
             $session = $read;
+            $was = (string) (self::states($order_id)[(string) $session_id] ?? '');
 
+            // Its end first: what apply() judges (a coin page's hour, a release) counts from when it really ran out.
+            self::keep_end($order_id, $session, $was);
             self::apply($order_id, $session, $event);
-            self::keep_end($order_id, $session);
+            if (self::state($session) === 'expired:unpaid' && strpos($was, 'open:') === 0 && self::belongs($order_id, $session)
+                && (self::states($order_id)[(string) $session_id] ?? '') === $was) {
+                // Run out, and apply() kept no state for it (another page of a paid order, nothing on it): kept here, so
+                // the next read does not take it for run out now again ({@see ran_out_now()}).
+                self::set_state($order_id, $session);
+            }
             self::keep_watching($order_id, $session);
 
             if ($event_id !== '') {
@@ -1561,33 +1718,52 @@ class Orboni_LatePoint_Orders
     }
 
     /**
-     * While the order's current page reads open past its time (Orboni holds a
-     * page open while a network cannot be read), the end kept here is at
-     * least now, and never moved back: the release of a page that cannot be
-     * read a day after it ended, and a late payment's day, count from when it
-     * really ends. It is read again CHECK_AGAIN minutes on, as long as it
-     * reads so: once it reads run out, its bookings are released then, and
-     * the read-backs of a page's end (a late payment) are set from the end
-     * kept, whatever webhook comes.
+     * While a page of the order reads open past its time (Orboni holds a page
+     * open while a network cannot be read), its end kept here
+     * ({@see META_ENDS}) is at least now, and never moved back, and it is
+     * read again CHECK_AGAIN minutes on, as long as it reads so; a page kept
+     * so and last read open that now reads run out ran out no sooner than
+     * this read (erring later). Every end judged for a page counts from that
+     * ({@see end_of()}): the hour a page with a coin chosen waits, whether
+     * Orboni may still complete a payment on it, the 14-day watch. For the
+     * current page the end the order keeps ({@see META_EXPIRES}) moves the
+     * same way, never behind Orboni's own: the release of a page that cannot
+     * be read a day after it ended, and a late payment's day, count from when
+     * it really ends, and once it reads run out, the read-backs of a page's
+     * end (a late payment) are set from it, whatever webhook comes.
      *
      * @param  array<string, mixed>  $session
+     * @param  string  $was  the page's state as last applied, before this read
      */
-    private static function keep_end($order_id, array $session)
+    private static function keep_end($order_id, array $session, $was = '')
     {
+        $id = (string) ($session['id'] ?? '');
         $status = (string) ($session['status'] ?? '');
-        if (! in_array($status, ['open', 'expired'], true) || (string) ($session['id'] ?? '') !== self::meta($order_id, self::META_SESSION) || ! self::belongs($order_id, $session)) {
+        if (! in_array($status, ['open', 'expired'], true) || ! self::belongs($order_id, $session)) {
+            return;
+        }
+        $ends = self::json_meta($order_id, self::META_ENDS);
+        $past = (int) ($session['expires_at'] ?? 0) <= time();
+        if (($status === 'open' && $past) || self::ran_out_now($order_id, $session, $was)) {
+            if ((int) ($ends[$id] ?? 0) < time()) {
+                $ends[$id] = time();
+                self::set_list($order_id, self::META_ENDS, $ends);
+            }
+        }
+        if ($status === 'open' && $past) {
+            // Open past its time: read again soon, whether or not another read-back was set.
+            self::add_check($order_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+        }
+        if ($id !== self::meta($order_id, self::META_SESSION)) {
             return;
         }
         $kept = (int) self::meta($order_id, self::META_EXPIRES);
+        $end = max((int) ($session['expires_at'] ?? 0), (int) ($ends[$id] ?? 0));
+        if ($kept < $end) {
+            $kept = $end;
+            self::set_meta($order_id, self::META_EXPIRES, (string) $kept);
+        }
         if ($status === 'open') {
-            if ($kept < time() || (int) ($session['expires_at'] ?? 0) <= time()) {
-                if ($kept < time()) {
-                    self::set_meta($order_id, self::META_EXPIRES, (string) time());
-                }
-                // Open past its time: read again soon, whether or not another read-back was set.
-                self::add_check($order_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
-            }
-
             return;
         }
         // Run out after it was read open past its time: the read-backs after a page's end, from the end kept
@@ -1599,6 +1775,77 @@ class Orboni_LatePoint_Orders
                     wp_schedule_single_event($at, self::CHECK_HOOK, [(int) $order_id]);
                 }
             }
+        }
+    }
+
+    /**
+     * When the page ended: Orboni's end, moved to the end kept here for it
+     * when that is later (it was read open past its time, {@see keep_end()},
+     * whichever page is current); for the order's current page also the end
+     * the order keeps, once that is past. One kept still ahead is the page's
+     * end as made, and Orboni's earlier end then stands (it was closed before
+     * its time).
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function end_of($order_id, array $session)
+    {
+        $id = (string) ($session['id'] ?? '');
+        $ends = (int) ($session['expires_at'] ?? 0);
+        if ($id === '' || (int) $order_id <= 0) {
+            return $ends;
+        }
+        $ends = max($ends, (int) (self::json_meta($order_id, self::META_ENDS)[$id] ?? 0));
+        // Found run out in this request after it was read open past its time: no sooner than then.
+        $ends = max($ends, (int) (self::$ran_out[$id] ?? 0));
+        if ($id === self::meta($order_id, self::META_SESSION)) {
+            $kept = (int) self::meta($order_id, self::META_EXPIRES);
+            if ($kept <= time()) {
+                $ends = max($ends, $kept);
+            }
+        }
+
+        return $ends;
+    }
+
+    /**
+     * A page kept so ({@see keep_end()}: read open past its time) and last
+     * read open, that reads run out now: it ran out no sooner than this read.
+     * True, and every end judged for it in this request counts from now
+     * ({@see end_of()}), whether or not the end kept is written.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $was  the page's state as last applied, before this read
+     * @param  array<string, int>|null  $ends  the ends kept, when not the order's meta (a deleted order's record)
+     */
+    private static function ran_out_now($order_id, array $session, $was, $ends = null)
+    {
+        $id = (string) ($session['id'] ?? '');
+        $ends = is_array($ends) ? $ends : self::json_meta($order_id, self::META_ENDS);
+        if ($id === '' || ($session['status'] ?? '') !== 'expired' || strpos((string) $was, 'open:') !== 0 || ! isset($ends[$id])) {
+            return false;
+        }
+        self::$ran_out[$id] = time();
+
+        return true;
+    }
+
+    /**
+     * A page another than the one being applied, read just now under the
+     * order's lock ({@see coin_page()}): its end kept as a read-back keeps it
+     * ({@see keep_end()}), and, run out with nothing paid after it was last
+     * read open with nothing paid (or never read), that state kept, so a
+     * later read does not take it for run out now again. Nothing else changes
+     * on that: its note and the release are the ones being done.
+     *
+     * @param  array<string, mixed>  $page
+     * @param  string  $was  its state as last applied
+     */
+    private static function seen($order_id, array $page, $was)
+    {
+        self::keep_end($order_id, $page, $was);
+        if (self::state($page) === 'expired:unpaid' && ($was === '' || $was === 'open:unpaid')) {
+            self::set_state($order_id, $page);
         }
     }
 
@@ -1657,6 +1904,14 @@ class Orboni_LatePoint_Orders
      */
     private static function check_again($order_id)
     {
+        $close = self::meta($order_id, self::META_CLOSE);
+        if ($close !== '') {
+            // A close kept and not done yet: tried again for 14 days from when it was first kept, whatever the page's age.
+            $since = max(0, time() - (int) explode(' ', $close)[0]);
+            if ($since < self::WATCH_DAYS * DAY_IN_SECONDS) {
+                self::add_check($order_id, time() + self::back_off($since, DAY_IN_SECONDS));
+            }
+        }
         $past = time() - (int) self::meta($order_id, self::META_EXPIRES);
         if ($past < self::WATCH_DAYS * DAY_IN_SECONDS && self::watched($order_id)) {
             self::add_check($order_id, time() + self::back_off($past, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
@@ -1698,7 +1953,8 @@ class Orboni_LatePoint_Orders
             return;
         }
 
-        $since = time() - (int) ($session['expires_at'] ?? 0);
+        // From when it really ran out: a page Orboni held open past its time counts from its end kept here.
+        $since = time() - self::end_of($order_id, $session);
         if ($since < self::WATCH_DAYS * DAY_IN_SECONDS) {
             self::add_check($order_id, time() + self::back_off($since, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
 
@@ -1752,6 +2008,7 @@ class Orboni_LatePoint_Orders
 
             self::read_back($order_id);
             self::release_stale($order_id);
+            self::release_held($order_id);
             self::refit($order_id);
             self::close_kept($order_id);
             self::close_spared($order_id);
@@ -1784,7 +2041,48 @@ class Orboni_LatePoint_Orders
             // Read as it is: what it says was applied.
             return;
         }
-        self::release($order_id, __('The order\'s Orboni payment page could not be read for over a day after it ended (its key removed or replaced, or Orboni not reached), and no payment was recorded on it: the order\'s bookings were cancelled, so their time is free again, and the order was cancelled. A payment found on it later is still recorded, and brings them back while their time is free.', 'orboni-for-latepoint'));
+        $lock = self::lock_name($order_id);
+        if (! Orboni_LatePoint_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        try {
+            // Under the lock: the pages it reads, and what it changes, are the order's alone meanwhile.
+            self::release($order_id, __('The order\'s Orboni payment page could not be read for over a day after it ended (its key removed or replaced, or Orboni not reached), and no payment was recorded on it: the order\'s bookings were cancelled, so their time is free again, and the order was cancelled. A payment found on it later is still recorded, and brings them back while their time is free.', 'orboni-for-latepoint'));
+        } finally {
+            Orboni_LatePoint_Lock::release($lock);
+        }
+    }
+
+    /**
+     * The order's current page ran out unpaid, as already read, and the
+     * plugin still holds its bookings (or the order, with none, is still
+     * open, {@see holding()}): they were kept for a page a coin was chosen
+     * on, one that could not be read, or left to this by Orboni's webhook,
+     * which reads no other page ({@see coin_page()}). Looked
+     * at again, under the order's lock, so they are released once that page
+     * no longer may be paid.
+     */
+    private static function release_held($order_id)
+    {
+        $current = self::meta($order_id, self::META_SESSION);
+        if ($current === '' || (self::states($order_id)[$current] ?? '') !== 'expired:unpaid' || ! self::waiting($order_id) || self::released($order_id) || ! self::holding($order_id)) {
+            return;
+        }
+        $lock = self::lock_name($order_id);
+        if (! Orboni_LatePoint_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        try {
+            if ((self::states($order_id)[$current] ?? '') === 'expired:unpaid' && self::waiting($order_id)) {
+                self::release($order_id);
+            }
+        } finally {
+            Orboni_LatePoint_Lock::release($lock);
+        }
     }
 
     /**
@@ -1987,6 +2285,21 @@ class Orboni_LatePoint_Orders
         return in_array('complete:paid', self::states($order_id), true) && ! self::unfinished($order_id) && self::waiting($order_id);
     }
 
+    /**
+     * Every page of the order recorded paid in full was paid while the order
+     * did not wait for crypto (cancelled, or paid another way, then waiting
+     * again): not short of anything, but not applied ({@see left_alone()}).
+     */
+    public static function paid_alone($order_id)
+    {
+        $alone = array_values(array_filter(self::json_meta($order_id, self::META_ALONE), 'is_string'));
+        $paid = array_keys(array_filter(self::states($order_id), static function ($state) {
+            return $state === 'complete:paid';
+        }));
+
+        return $paid !== [] && array_diff(array_map('strval', $paid), $alone) === [];
+    }
+
     /** One of the order's pages closed with part of the amount paid: the customer is to settle it with the site. */
     public static function part_paid_closed($order_id)
     {
@@ -2053,6 +2366,7 @@ class Orboni_LatePoint_Orders
             }
         };
         $states = (array) ($record['states'] ?? []);
+        $ends = (array) ($record['ends'] ?? []);
         $ended = (int) ($record['expires'] ?? 0) <= time() - self::LATE_HOURS * HOUR_IN_SECONDS;
         foreach (array_slice($sessions, -self::PAGES_READ) as $id) {
             $state = (string) ($states[$id] ?? '');
@@ -2097,12 +2411,18 @@ class Orboni_LatePoint_Orders
 
                 continue;
             }
-            if (! self::payable($session)) {
+            // Its end kept, as the order kept it (a deleted order's meta is gone): what follows counts from it. Run out after it
+            // was read open past its time: no sooner than now (nothing written without the order's lock).
+            if (isset($ends[$id])) {
+                self::$ran_out[$id] = max((int) (self::$ran_out[$id] ?? 0), (int) $ends[$id]);
+            }
+            self::ran_out_now($order_id, $session, $state, $ends);
+            if (! self::payable($order_id, $session)) {
                 continue;
             }
-            if ($spare && self::coin_waits($session)) {
+            if ($spare && self::coin_waits($order_id, $session)) {
                 Orboni_LatePoint_Log::info(sprintf('Order %d: %s, but a coin is chosen on session %s; it is closed an hour after its end.', $order_id, $why, $id));
-                $spared[$id] = self::spare_end($session);
+                $spared[$id] = max(self::spare_end($session), self::end_of($order_id, $session));
                 if (! array_key_exists($id, self::json_meta($order_id, self::META_CANCEL_SPARED))) {
                     $say(sprintf(
                         /* translators: 1: what happened, e.g. "Its booking was cancelled", 2: Orboni checkout session id */
@@ -2143,8 +2463,11 @@ class Orboni_LatePoint_Orders
             try {
                 // Kept with their end, beside those kept before (read fresh): a read-back looks at each once it should have
                 // run out, and closes it an hour after.
-                $kept = self::json_meta($order_id, self::META_CANCEL_SPARED);
-                $all = $spared + $kept;
+                // A page kept before with a later end keeps it: a second cancel never brings its close sooner.
+                $all = self::json_meta($order_id, self::META_CANCEL_SPARED);
+                foreach ($spared as $id => $ends) {
+                    $all[$id] = max((int) $ends, (int) ($all[$id] ?? 0));
+                }
                 self::set_list($order_id, self::META_CANCEL_SPARED, $all);
                 self::add_check($order_id, min(array_map([self::class, 'spare_look'], $all)));
             } catch (Throwable $e) {
@@ -2216,14 +2539,15 @@ class Orboni_LatePoint_Orders
 
                     continue;
                 }
-                // The later of its end as kept (it was seen open until then) and Orboni's.
-                $ends = max($ends, (int) ($session['expires_at'] ?? 0));
+                // The later of its end as kept (it was seen open until then) and Orboni's, or the one kept here when Orboni held
+                // it open past its time ({@see end_of()}).
+                $ends = max($ends, self::end_of($order_id, $session));
                 if ($ends + self::COIN_SECONDS > time()) {
                     $left[$id] = $ends;
 
                     continue;
                 }
-                if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! self::payable($session)) {
+                if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! self::payable($order_id, $session)) {
                     continue;
                 }
                 $closed = $api->expire_session($id);
@@ -2247,7 +2571,15 @@ class Orboni_LatePoint_Orders
                     ));
                 }
             }
-            if ($left !== $spared) {
+            // Read again before it is written: a page a cancel kept meanwhile, without the lock ({@see close_pages()}), stays,
+            // with the later of its two ends; one let go meanwhile (the order taken up again) is not kept again.
+            $now = self::json_meta($order_id, self::META_CANCEL_SPARED);
+            $merged = array_diff_key($now, $spared);
+            foreach (array_intersect_key($left, $now) as $id => $ends) {
+                $merged[$id] = max((int) $ends, (int) $now[$id]);
+            }
+            $left = $merged;
+            if ($left !== $now) {
                 self::set_list($order_id, self::META_CANCEL_SPARED, $left);
             }
             if ($left !== []) {
@@ -2288,29 +2620,34 @@ class Orboni_LatePoint_Orders
     /**
      * A page with a coin chosen on it, open or ended less than an hour ago
      * (COIN_SECONDS): an address was shown, and a transfer sent from an
-     * exchange may not be seen yet.
+     * exchange may not be seen yet. Its end is the latest known: Orboni's, the
+     * one kept here when Orboni held it open past its time ({@see end_of()}),
+     * or the one a cancel kept it with ({@see META_CANCEL_SPARED}).
      *
      * @param  array<string, mixed>  $session
      */
-    private static function coin_waits(array $session)
+    private static function coin_waits($order_id, array $session)
     {
+        $ends = max(self::end_of($order_id, $session), (int) (self::json_meta($order_id, self::META_CANCEL_SPARED)[(string) ($session['id'] ?? '')] ?? 0));
+
         return ! empty($session['payment'])
-            && (($session['status'] ?? '') === 'open' || (int) ($session['expires_at'] ?? 0) > time() - self::COIN_SECONDS);
+            && (($session['status'] ?? '') === 'open' || $ends > time() - self::COIN_SECONDS);
     }
 
     /**
      * A page Orboni may still complete a payment on: open, or ran out less
-     * than LATE_HOURS ago and not closed since; not one held for the site's
-     * review, which Orboni does not close.
+     * than LATE_HOURS ago (from its end as {@see end_of()} knows it) and not
+     * closed since; not one held for the site's review, which Orboni does
+     * not close.
      *
      * @param  array<string, mixed>  $session
      */
-    private static function payable(array $session)
+    private static function payable($order_id, array $session)
     {
         $status = (string) ($session['status'] ?? '');
 
         return empty($session['needs_review']) && ($status === 'open'
-            || ($status === 'expired' && empty($session['closed_at']) && (int) ($session['expires_at'] ?? 0) > time() - self::LATE_HOURS * HOUR_IN_SECONDS));
+            || ($status === 'expired' && empty($session['closed_at']) && self::end_of($order_id, $session) > time() - self::LATE_HOURS * HOUR_IN_SECONDS));
     }
 
     /**
@@ -2382,6 +2719,42 @@ class Orboni_LatePoint_Orders
         return is_array($session) && self::belongs($order_id, $session)
             && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
             && ! empty($session['payment']);
+    }
+
+    /**
+     * Another page of the order than its current one, open with a coin chosen
+     * on it as read now ({@see picking()}): the customer may be paying it, so
+     * no new page is made, and none reused, beside it. Only those last read
+     * open with nothing paid, or not read yet, are asked about, quickly. One
+     * of them that cannot be read now (Orboni not answering) may be such a
+     * page: while a payment could still come on the order's pages
+     * ({@see late()}, as {@see coin_page()} counts one), its id, so nothing
+     * is made beside it now; one whose key is gone is passed over.
+     *
+     * @return array<string, mixed>|string|null the page as read; the id of one that could not be read; or null
+     */
+    public static function picking_page($order_id)
+    {
+        $current = self::meta($order_id, self::META_SESSION);
+        $states = self::states($order_id);
+        foreach (array_reverse(array_slice(self::sessions($order_id), -self::PAGES_READ)) as $id) {
+            $state = (string) ($states[$id] ?? '');
+            if ($id === $current || ($state !== '' && $state !== 'open:unpaid')) {
+                continue;
+            }
+            $key = Orboni_LatePoint_Settings::key_for_session($id);
+            $session = $key !== '' ? (new Orboni_LatePoint_Api($key, true))->get_session($id) : null;
+            if (is_wp_error($session) && ! Orboni_LatePoint_Checkout::not_found($session) && self::late($order_id)) {
+                Orboni_LatePoint_Log::error(sprintf('Order %d: session %s could not be read to see whether a coin is chosen on it: %s', $order_id, $id, $session->get_error_message()));
+
+                return (string) $id;
+            }
+            if (is_array($session) && self::picking($order_id, $session) && is_string($session['url'] ?? null)) {
+                return $session;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -2507,10 +2880,29 @@ class Orboni_LatePoint_Orders
                 self::money($session, 'amount_received')
             );
         }
+        if (self::state($session) === 'complete:paid') {
+            self::alone($order_id, (string) $session['id']);
+        }
         self::note($order_id, $text);
         Orboni_LatePoint_Log::error(sprintf('Order %d: paid on session %s while not waiting for it.', $order_id, $session['id']));
         // Once a page and kind: held, part of it, or all of it.
         self::alert($order_id, 'alone:'.(string) $session['id'].':'.$payment, $text);
+    }
+
+    /**
+     * A page paid in full while the order did not wait for it (cancelled,
+     * paid another way, or paid by another page), recorded as it is: should
+     * the order wait again (taken up from Cancelled, the other payment
+     * deleted, the page that paid it taken back), the customer is told it was
+     * not applied, never that it did not cover the order ({@see paid_alone()}).
+     */
+    private static function alone($order_id, $session_id)
+    {
+        $alone = array_values(array_filter(self::json_meta($order_id, self::META_ALONE), 'is_string'));
+        if (! in_array((string) $session_id, $alone, true)) {
+            $alone[] = (string) $session_id;
+            self::set_list($order_id, self::META_ALONE, $alone);
+        }
     }
 
     /**
@@ -2620,6 +3012,10 @@ class Orboni_LatePoint_Orders
         if (self::unfinished($order_id) || self::released($order_id) || self::money_waits(self::states_now($order_id, $session))) {
             return;
         }
+        // A page a coin was chosen on that may still be paid, or money no webhook brought yet on an older page: held.
+        if (self::coin_page($order_id, $session) !== '') {
+            return;
+        }
         $marks = self::booking_marks($order_id);
         $freed = 0;
         foreach (self::bookings($order_id) as $booking) {
@@ -2634,6 +3030,160 @@ class Orboni_LatePoint_Orders
         } else {
             self::note($order_id, __('The Orboni payment page expired with nothing paid. The order\'s bookings were left as they are: they no longer wait as Payment Pending.', 'orboni-for-latepoint'));
         }
+    }
+
+    /**
+     * A page of the order that keeps its bookings holding their time though
+     * its current page has run out unpaid: its id, or ''. Its pages as read
+     * now, the newest ten (`$session` as just read, the others read again,
+     * those last read open or run out with nothing paid, each read's end kept
+     * as a read-back keeps it, {@see seen()}); only while the release would
+     * let something go ({@see holding()}), so nothing is asked of Orboni
+     * otherwise. Orboni's webhook waits for its answer, so in its request no
+     * other page is read: when one would be, the release is left to a
+     * read-back a minute on ({@see release_held()}), `later`.
+     *
+     * - Money on one (on its way, held, part paid, paid: its webhook not
+     *   taken, or none set up) → that read applied now, as a read-back
+     *   applies it, so the order follows it (paid, or holding its time while
+     *   the money moves).
+     * - A coin chosen on one that may still be paid, open or ended less than
+     *   an hour ago ({@see coin_waits()}) → read again once that hour is
+     *   over, a note saying so, once a page.
+     * - One last read open that cannot be read now (Orboni not answering,
+     *   its key refused) → it counts only while a payment could still arrive
+     *   in time ({@see late()}), read again meanwhile, a note once a page: a
+     *   page that cannot be read never holds a booking for good, and
+     *   {@see release_stale()} releases it in the end.
+     *
+     * @param  array<string, mixed>|null  $session  the page being applied, as read just now
+     */
+    private static function coin_page($order_id, $session = null)
+    {
+        if (! self::holding($order_id)) {
+            return '';
+        }
+        $read = is_array($session) ? (string) ($session['id'] ?? '') : '';
+        $states = self::states($order_id);
+        $later = false;
+        foreach (array_reverse(array_slice(self::sessions($order_id), -self::PAGES_READ)) as $id) {
+            $id = (string) $id;
+            $state = (string) ($states[$id] ?? '');
+            if ($id === $read) {
+                $page = $session;
+            } else {
+                if (isset(self::$closed[$id]) || ($state !== '' && $state !== 'open:unpaid' && $state !== 'expired:unpaid')) {
+                    continue;
+                }
+                if (self::$answering) {
+                    // Orboni's webhook waits for the answer: no other page is read in it. The page it brought still counts.
+                    $later = true;
+
+                    continue;
+                }
+                $key = Orboni_LatePoint_Settings::key_for_session($id);
+                $page = $key !== '' ? (new Orboni_LatePoint_Api($key, true))->get_session($id) : new WP_Error('orboni_no_key', 'No secret key of the page\'s mode is saved.');
+                if (is_wp_error($page) && Orboni_LatePoint_Checkout::not_found($page)) {
+                    continue;
+                }
+                if (is_wp_error($page)) {
+                    if (($state !== '' && $state !== 'open:unpaid') || ! self::late($order_id)) {
+                        continue;
+                    }
+                    Orboni_LatePoint_Log::error(sprintf('Order %d: session %s could not be read to see whether it is being paid: %s', $order_id, $id, $page->get_error_message()));
+                    self::add_check($order_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+                    if (self::once($order_id, 'unread:'.$id)) {
+                        self::note($order_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('The order\'s bookings keep their time for now: its Orboni payment page %s, still open when last read, could not be read, and a payment sent to it may still pay the order. It is read again; the bookings are released once its newest page ended over a day ago and nothing was paid.', 'orboni-for-latepoint'),
+                            $id
+                        ));
+                    }
+                    self::$holder[$order_id] = $id;
+
+                    return $id;
+                }
+                if (! is_array($page) || ! self::belongs($order_id, $page)) {
+                    continue;
+                }
+                // Its end as a read-back keeps it: run out after it was read open past its time, no sooner than now.
+                self::seen($order_id, $page, $state);
+                $payment = (string) ($page['payment_status'] ?? '');
+                if (in_array($payment, ['processing', 'partially_paid', 'held'], true) || self::state($page) === 'complete:paid') {
+                    // Money on it that no webhook brought yet: applied now, so the order follows it.
+                    self::apply($order_id, $page);
+                    self::keep_watching($order_id, $page);
+
+                    return $id;
+                }
+                if ($payment !== 'unpaid') {
+                    continue;
+                }
+            }
+            if (! is_array($page) || ! self::coin_waits($order_id, $page) || ! self::payable($order_id, $page)) {
+                continue;
+            }
+            // Read again once its hour is over (a page still open past its time, a quarter of an hour on).
+            self::add_check($order_id, max(time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS, self::end_of($order_id, $page) + self::COIN_SECONDS + MINUTE_IN_SECONDS));
+            if (self::once($order_id, 'coin_held:'.$id)) {
+                self::note($order_id, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('The order\'s bookings keep their time: a coin was chosen on its Orboni payment page %s, and a payment sent to it (from an exchange, say) may still arrive and would pay the order. They are released if nothing arrives within an hour of that page\'s end.', 'orboni-for-latepoint'),
+                    $id
+                ));
+            }
+            self::$holder[$order_id] = $page;
+
+            return $id;
+        }
+        if ($later) {
+            // Left to a read-back a minute on ({@see release_held()}), which reads them.
+            self::add_check($order_id, time() + MINUTE_IN_SECONDS);
+
+            return 'later';
+        }
+
+        return '';
+    }
+
+    /**
+     * What a release would let go: a booking the plugin holds, or an order
+     * with no booking at all (an event's registration, a bundle), still open,
+     * which the release would cancel.
+     */
+    private static function holding($order_id)
+    {
+        if (self::holds($order_id)) {
+            return true;
+        }
+        $order = self::order($order_id);
+
+        return $order && (string) $order->status !== LATEPOINT_ORDER_STATUS_CANCELLED && self::bookings($order_id) === [];
+    }
+
+    /** The plugin holds a booking of the order: waiting as Payment Pending, as it set it. */
+    private static function holds($order_id)
+    {
+        $marks = self::booking_marks($order_id);
+        foreach (self::bookings($order_id) as $booking) {
+            if (self::mark_of($marks, $booking) === 'held' && (string) $booking->status === self::PAYMENT_PENDING) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The page that kept the order's bookings from being released in this
+     * request ({@see coin_page()}): as read (a coin chosen on it), its id
+     * (it could not be read), or null.
+     *
+     * @return array<string, mixed>|string|null
+     */
+    public static function holder($order_id)
+    {
+        return self::$holder[(int) $order_id] ?? null;
     }
 
     /**
@@ -2765,7 +3315,7 @@ class Orboni_LatePoint_Orders
         if ($stopped) {
             self::note($order_id, __('An earlier request stopped while LatePoint recorded this payment (another plugin ended it). Nothing was done twice: check that the order\'s notifications went out.', 'orboni-for-latepoint'));
             Orboni_LatePoint_Log::error(sprintf('Order %d: recorded in a request that stopped inside LatePoint\'s actions; finished now.', $order_id));
-            self::alert($order_id, 'stopped', sprintf(
+            self::alert($order_id, 'stopped:'.self::round($order_id), sprintf(
                 /* translators: %s: the order's confirmation code */
                 __('Order #%s was being recorded as paid in a request that stopped half way. It is finished now; check that its notifications went out.', 'orboni-for-latepoint'),
                 self::code($order_id)
@@ -3058,7 +3608,7 @@ class Orboni_LatePoint_Orders
                 implode(', ', $cancelled)
             );
             self::note($order_id, $text);
-            self::alert($order_id, 'cancelled_booking', $text);
+            self::alert($order_id, 'cancelled_booking:'.self::round($order_id), $text);
         }
 
         return $why;
@@ -3171,7 +3721,7 @@ class Orboni_LatePoint_Orders
             self::money($session, 'amount_received')
         );
         self::note($order_id, $text);
-        self::alert($order_id, 'refused', $text);
+        self::alert($order_id, 'refused:'.self::round($order_id), $text);
     }
 
     /**
@@ -3275,11 +3825,13 @@ class Orboni_LatePoint_Orders
                 ]))
             );
             self::note($order_id, $text);
-            self::alert($order_id, 'reversed_kept:'.(string) $session['id'], $text);
+            self::alert($order_id, 'reversed_kept:'.(string) $session['id'].':'.self::round($order_id), $text);
         } else {
             self::close_order($order_id, 'reversed');
         }
+        // Once a page and round: money that leaves the chain again after the page paid again is emailed too.
         $id = (string) $session['id'];
+        $round = $id.':'.self::round($order_id);
         if ($cancelled !== []) {
             $text = sprintf(
                 /* translators: 1: the order's confirmation code, 2: the bookings' codes, e.g. "AB12CD3" */
@@ -3288,7 +3840,7 @@ class Orboni_LatePoint_Orders
                 implode(', ', $cancelled)
             );
             self::note($order_id, $text);
-            self::alert($order_id, 'reversed_cancelled:'.$id, $text);
+            self::alert($order_id, 'reversed_cancelled:'.$round, $text);
         }
         if ($started !== []) {
             $text = sprintf(
@@ -3297,11 +3849,11 @@ class Orboni_LatePoint_Orders
                 implode(', ', $started)
             );
             self::note($order_id, $text);
-            self::alert($order_id, 'started:'.$id, $text);
+            self::alert($order_id, 'started:'.$round, $text);
         }
         if (! $covered && $cancelled === [] && $started === []) {
             // No booking of its own to say (cancelled, given another status, or none): the reversal is emailed all the same.
-            self::alert($order_id, 'reversed:'.$id, sprintf(
+            self::alert($order_id, 'reversed:'.$round, sprintf(
                 /* translators: 1: the order's confirmation code, 2: Orboni session id, 3: the amount still counted as received, with its currency */
                 __('The money that paid order #%1$s on Orboni payment page %2$s left the chain (a reorganisation or a double spend); %3$s still counts as received. Its transaction was deleted; none of its bookings had the status the payment gave them any more, so none was changed. Settle it with the customer.', 'orboni-for-latepoint'),
                 self::code($order_id),
@@ -3313,10 +3865,18 @@ class Orboni_LatePoint_Orders
         self::settle($order_id, self::REVERSED_STEP, $session);
     }
 
-    /** @throws RuntimeException when it was not saved */
+    /**
+     * The order's step saved; when it changes, when it was reached too
+     * ({@see META_STEP_AT}).
+     *
+     * @throws RuntimeException when it was not saved
+     */
     private static function reach($order_id, $step, $session_id)
     {
         $value = $step.' '.$session_id;
+        if (self::meta($order_id, self::META_STEP) !== $value) {
+            self::set_meta($order_id, self::META_STEP_AT, (string) microtime(true));
+        }
         self::set_meta($order_id, self::META_STEP, $value);
         if (self::meta($order_id, self::META_STEP) !== $value) {
             throw new RuntimeException('The order\'s step was not saved.');
@@ -3435,6 +3995,8 @@ class Orboni_LatePoint_Orders
             );
             self::note($order_id, $text);
             self::alert($order_id, 'twice:'.$id, $text);
+            // Not applied: should the page that paid it be taken back, the customer is told so, never "does not cover".
+            self::alone($order_id, $id);
             self::set_state($order_id, $session);
             Orboni_LatePoint_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order_id, $id));
         } elseif ($new && $step === self::REVERSED_STEP && self::waiting($order_id)) {

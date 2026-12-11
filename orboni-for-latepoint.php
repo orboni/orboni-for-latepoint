@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for LatePoint
  * Plugin URI:        https://orboni.com/docs/latepoint
  * Description:       Take payments for LatePoint bookings in crypto — USDT, USDC, BTC, ETH and more — paid straight to your own wallets. A payment processor for LatePoint's booking form; Orboni never holds your money.
- * Version:           1.0.2
+ * Version:           1.0.3
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  latepoint
@@ -16,7 +16,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_LATEPOINT_VERSION', '1.0.2');
+define('ORBONI_LATEPOINT_VERSION', '1.0.3');
 define('ORBONI_LATEPOINT_FILE', __FILE__);
 define('ORBONI_LATEPOINT_DIR', plugin_dir_path(__FILE__));
 

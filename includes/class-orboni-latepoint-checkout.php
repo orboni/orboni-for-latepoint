@@ -215,7 +215,7 @@ class Orboni_LatePoint_Checkout
             return self::refused('part_paid');
         }
         if (Orboni_LatePoint_Orders::paid_short($order_id)) {
-            return self::refused('settle');
+            return self::refused(Orboni_LatePoint_Orders::paid_alone($order_id) ? 'alone' : 'settle');
         }
         if (! Orboni_LatePoint_Orders::waiting($order_id)) {
             return self::refused('closed');
@@ -280,7 +280,7 @@ class Orboni_LatePoint_Checkout
             // Short only once the order's own record says so: paid in full and not recorded yet
             // (the webhook has the order, or a step of it failed) is money on its way.
             if (Orboni_LatePoint_Orders::paid_short($order_id)) {
-                return self::refused('settle');
+                return self::refused(Orboni_LatePoint_Orders::paid_alone($order_id) ? 'alone' : 'settle');
             }
 
             return self::refused(($session['payment_status'] ?? '') === 'held' ? 'held' : 'moving');
@@ -427,21 +427,42 @@ class Orboni_LatePoint_Checkout
         $body = self::session_body($intent, $amount, $currency);
         $priced = self::priced($amount, $currency, $body);
 
+        $same = Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_AMOUNT) === $priced
+            && is_array($current) && strpos((string) ($current['id'] ?? ''), $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0;
+        // A coin chosen on it, for the same amount and details: the customer may be paying it. Opened again whatever
+        // time it has left: a second page beside it would take a payment of its own.
+        if ($same && self::picked($current) && Orboni_LatePoint_Orders::picking($order_id, $current)) {
+            Orboni_LatePoint_Log::info(sprintf('Order %d: session %s, with a coin chosen on it, opened again.', $order_id, $current['id']));
+
+            return $current['url'];
+        }
+        // A coin chosen on an older page still open, which asks what is due now: the customer may be paying it there. No
+        // page is made, and none reused, beside it: refused, with the way back to that page. One asking less (the price
+        // raised since) would not pay the booking: a page for what is due is made, and that one left open.
+        $older = Orboni_LatePoint_Orders::picking_page($order_id);
+        if (is_string($older)) {
+            // One that may be so could not be read just now: nothing made beside it, the customer asked to try again.
+            return self::refused('checking_page');
+        }
+        if (is_array($older) && Orboni_LatePoint_Orders::covered($order_id, $older)) {
+            Orboni_LatePoint_Log::info(sprintf('Order %d: a coin is chosen on session %s, still open, so no other page is opened.', $order_id, $older['id']));
+
+            return self::refused_to('left_open', (string) $older['url']);
+        }
         // Opened again for the same amount and customer: the session still open is reused,
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
-        if (self::reusable($current) && Orboni_LatePoint_Orders::belongs($order_id, $current) && Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_AMOUNT) === $priced
-            && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
+        if ($same && self::reusable($current) && Orboni_LatePoint_Orders::belongs($order_id, $current)) {
             Orboni_LatePoint_Log::info(sprintf('Order %d: session %s reused.', $order_id, $current['id']));
 
             return $current['url'];
         }
-        // A coin chosen on it, for the same amount and details: the customer may be paying it. Opened again whatever
-        // time it has left: a second page beside it would take a payment of its own.
-        if (self::picked($current) && Orboni_LatePoint_Orders::picking($order_id, $current) && Orboni_LatePoint_Orders::meta($order_id, Orboni_LatePoint_Orders::META_AMOUNT) === $priced
-            && strpos((string) $current['id'], $mode === 'test' ? 'cs_test_' : 'cs_live_') === 0) {
-            Orboni_LatePoint_Log::info(sprintf('Order %d: session %s, with a coin chosen on it, opened again.', $order_id, $current['id']));
+        // A coin chosen on it while it asks another amount, at least what is due now, or of other details: the customer
+        // may be paying it all the same. No second page beside it: refused, with the way back to it. One asking less, or
+        // of the other mode, would not pay the booking: replaced as below, and left open.
+        if (self::picked($current) && Orboni_LatePoint_Orders::picking($order_id, $current) && Orboni_LatePoint_Orders::covered($order_id, $current)) {
+            Orboni_LatePoint_Log::info(sprintf('Order %d: a coin is chosen on session %s, which asks another amount or other details now, so no other page is opened.', $order_id, $current['id']));
 
-            return $current['url'];
+            return self::refused_to('left_open', (string) $current['url']);
         }
 
         // The page open now asks another amount, or of other details, is of the other mode, or runs out
@@ -715,6 +736,12 @@ class Orboni_LatePoint_Checkout
         return new WP_Error($code, self::refusal($code, $currency));
     }
 
+    /** A refusal with the way it offers instead: the page a coin was chosen on. */
+    private static function refused_to($code, $url)
+    {
+        return new WP_Error($code, self::refusal($code), ['url' => (string) $url]);
+    }
+
     /**
      * The limits, filterable (`orboni_latepoint_limits`): `visitor`, the
      * tries to make a page a visitor may send in `window` seconds; `open`,
@@ -842,6 +869,9 @@ class Orboni_LatePoint_Checkout
             case 'settle':
                 return __('Your payment arrived, but it does not cover what is due on this booking now. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-latepoint');
 
+            case 'alone':
+                return __('Your crypto payment arrived when this booking was no longer waiting for it, so it was not applied. Please contact us about it before paying again: what you sent is not lost.', 'orboni-for-latepoint');
+
             case 'refused_taken':
                 return __('Your payment went through, but the time you chose is no longer available. Do not pay again: contact us for a refund or another time.', 'orboni-for-latepoint');
 
@@ -857,8 +887,14 @@ class Orboni_LatePoint_Checkout
             case 'past':
                 return __('The time you chose has already started, so this booking cannot be paid now. Please book again.', 'orboni-for-latepoint');
 
-            case 'checking':
-                return __('Your payment could not be checked just now. Please try again in a few minutes.', 'orboni-for-latepoint');
+            case 'checking_page':
+                return __('A payment page of this booking could not be checked just now, so no other was opened. Please try again in a few minutes.', 'orboni-for-latepoint');
+
+            case 'left_open':
+                return __('A coin was chosen on a payment page of this booking, so that page is left open: pay there, so you do not pay twice. Your booking keeps its time for now.', 'orboni-for-latepoint');
+
+            case 'left_open_released':
+                return __('A coin was chosen on a payment page of this booking, so that page is left open: pay there, so you do not pay twice. Your booking was released, and its time is free again: a payment there books it again while it is still free.', 'orboni-for-latepoint');
 
             case 'closed':
                 return __('This booking is no longer waiting for a crypto payment.', 'orboni-for-latepoint');

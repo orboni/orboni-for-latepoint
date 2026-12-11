@@ -166,7 +166,7 @@ class Orboni_LatePoint_Plugin
                     [$result, $read] = Orboni_LatePoint_Orders::sync($order_id, $id);
                     $session = is_array($read) ? $read : $closed;
                     if (! empty($closed['closed_at']) && ($session['payment_status'] ?? '') === 'unpaid') {
-                        self::say($order_id, 'left');
+                        self::say_left($order_id, $result);
                     }
                 }
             }
@@ -183,13 +183,17 @@ class Orboni_LatePoint_Plugin
         // it pays the order as it is now, and does not cover it when it does not: the same as once recorded.
         if (in_array($state, ['open', 'expired'], true) && is_array($session) && Orboni_LatePoint_Checkout::money_moving($session)) {
             self::say($order_id, self::arrived($order_id, $session));
-        } elseif ($state === 'open' && $action === 'return' && Orboni_LatePoint_Checkout::reusable($session) && (string) $session['id'] === $id) {
-            // Still open: the page they came from, never another.
+        } elseif ($state === 'open' && $action === 'return' && Orboni_LatePoint_Checkout::reusable($session) && (string) $session['id'] === $id
+            && Orboni_LatePoint_Orders::covered($order_id, $session)) {
+            // Still open: the page they came from, never another. One asking less than is due now (the price raised since)
+            // is not: the box says the booking waits, and "Pay with crypto" makes a page for what is due.
             Orboni_LatePoint_Checkout::redirect_to((string) $session['url']);
-        } elseif ($state === 'open' && Orboni_LatePoint_Orders::picking($order_id, $session) && (string) $session['id'] === $id) {
+        } elseif ($state === 'open' && Orboni_LatePoint_Orders::picking($order_id, $session) && (string) $session['id'] === $id
+            && Orboni_LatePoint_Orders::covered($order_id, $session)) {
             // A coin chosen on the page they left: open still, and said so, with the way back to it. Left open by this
             // back link, found so while another request holds the order, or come back to with too little time left
-            // to be sent on to it.
+            // to be sent on to it. One asking less than is due now (the price raised since) is not offered: the box
+            // says the booking waits, and "Pay with crypto" makes a page for what is due.
             self::say($order_id, 'left_open', self::back_to($order_id, $session));
         } elseif (in_array($state, ['open', 'expired'], true) && ! is_array($session) && $result !== 'gone' && $id !== '') {
             // Orboni could not be read: nothing is said to be paid or not.
@@ -198,6 +202,34 @@ class Orboni_LatePoint_Plugin
 
         wp_safe_redirect(self::return_url($intent, ''), 303);
         exit;
+    }
+
+    /**
+     * The page the customer left by its back link was closed: what they are
+     * told. Released → `left`. Kept for another page a coin was chosen on
+     * ({@see Orboni_LatePoint_Orders::coin_page()}) → `left_open` with the
+     * way back to it while it is open and asks what is due now, `kept` once
+     * it ended (a transfer sent to it may still arrive), when it asks less
+     * (the price raised since: never offered as the way to pay), or when it
+     * could not be read. The order not
+     * read again (another request has it, a step failed) → `checking`.
+     * Otherwise nothing: the order's own state says it.
+     */
+    private static function say_left($order_id, $result)
+    {
+        if (Orboni_LatePoint_Orders::released($order_id)) {
+            self::say($order_id, 'left');
+
+            return;
+        }
+        $holder = Orboni_LatePoint_Orders::holder($order_id);
+        if (is_array($holder) && Orboni_LatePoint_Orders::picking($order_id, $holder) && Orboni_LatePoint_Orders::covered($order_id, $holder)) {
+            self::say($order_id, 'left_open', self::back_to($order_id, $holder));
+        } elseif ($holder !== null) {
+            self::say($order_id, 'kept');
+        } elseif ($result !== 'applied') {
+            self::say($order_id, 'checking');
+        }
     }
 
     /**
@@ -256,7 +288,9 @@ class Orboni_LatePoint_Plugin
             if (is_string($page)) {
                 Orboni_LatePoint_Checkout::redirect_to($page);
             }
-            self::say($order_id, $page->get_error_code());
+            // Refused for a page a coin was chosen on: the way back to that page, never another.
+            $data = $page->get_error_data();
+            self::say($order_id, $page->get_error_code(), is_array($data) ? (string) ($data['url'] ?? '') : '');
         }
         wp_safe_redirect(self::return_url($intent, ''), 303);
         exit;
@@ -276,9 +310,10 @@ class Orboni_LatePoint_Plugin
     /**
      * Where the order's crypto payment is, for the customer: `paid`,
      * `moving`, `held`, `part_paid`, `settle`, `refused_taken`,
-     * `refused_past`, `refused_cancelled`, `open` (waiting, its page can be
-     * paid), `expired` (its page ran out and its bookings were let go),
-     * `elsewhere` (paid another way) or `closed`.
+     * `refused_past`, `refused_cancelled`, `alone` (paid in full while the
+     * order did not wait for it, and waiting again since), `open` (waiting,
+     * its page can be paid), `expired` (its page ran out and its bookings
+     * were let go), `elsewhere` (paid another way) or `closed`.
      */
     public static function state($order_id)
     {
@@ -298,7 +333,7 @@ class Orboni_LatePoint_Plugin
             return 'part_paid';
         }
         if (Orboni_LatePoint_Orders::paid_short($order_id)) {
-            return 'settle';
+            return Orboni_LatePoint_Orders::paid_alone($order_id) ? 'alone' : 'settle';
         }
         if (Orboni_LatePoint_Orders::waiting($order_id)) {
             return Orboni_LatePoint_Orders::released($order_id) ? 'expired' : 'open';
@@ -332,7 +367,7 @@ class Orboni_LatePoint_Plugin
             'expired' => __('The payment page closed before a payment arrived, so your booking was released and its time is free again. Pay with crypto to book the same time again while it is still free.', 'orboni-for-latepoint'),
             'elsewhere' => __('This booking was paid another way. Thank you.', 'orboni-for-latepoint'),
             'left' => __('The crypto payment was cancelled, and your booking released. Pay with crypto to book the same time again while it is still free.', 'orboni-for-latepoint'),
-            'left_open' => __('The payment page was left open, since a coin was chosen on it: a payment sent to it still confirms your booking, which keeps its time. To go back to it, pay with crypto here.', 'orboni-for-latepoint'),
+            'kept' => __('The payment page you left was closed. Your booking keeps its time for now: a payment sent to another payment page of it may still arrive. If none does, the booking is released.', 'orboni-for-latepoint'),
             'checking' => __('Your payment could not be checked just now. If you paid, your booking is confirmed by itself once the payment is confirmed; you can close this page.', 'orboni-for-latepoint'),
         ];
         $what = $state;
@@ -345,9 +380,13 @@ class Orboni_LatePoint_Plugin
             $why = Orboni_LatePoint_Checkout::why_not_again($order_id);
             $what = $why !== '' ? $why : $what;
         }
+        // A page left open for its coin, on an order whose bookings were released: never "keeps its time".
+        if ($what === 'left_open' && $state === 'expired') {
+            $what = 'left_open_released';
+        }
         $text = $texts[$what] ?? Orboni_LatePoint_Checkout::refusal($what, Orboni_LatePoint_Orders::currency($order_id));
         $payable = in_array($state, ['open', 'expired'], true) && ! in_array($what, ['moving', 'held', 'settle', 'checking', 'taken', 'past', 'cancelled'], true);
-        $url = $payable ? ($what === 'left_open' && $link !== '' ? $link : self::pay_url($order_id)) : '';
+        $url = $payable ? (in_array($what, ['left_open', 'left_open_released'], true) && $link !== '' ? $link : self::pay_url($order_id)) : '';
         $go = '';
         // Sent on only right after the booking form's own submit, and only when nothing else is to be said:
         // never from a confirmation reopened after a refusal, which would send the customer round again.
@@ -357,7 +396,7 @@ class Orboni_LatePoint_Plugin
             $go = is_array($made) && is_string($made['url'] ?? null) ? (string) $made['url'] : $url;
             $text = __('Your booking holds its time while you pay. Taking you to Orboni\'s payment page to pay in crypto…', 'orboni-for-latepoint');
         }
-        $good = in_array($what, ['paid', 'moving', 'held', 'open', 'elsewhere', 'checking', 'left_open'], true);
+        $good = in_array($what, ['paid', 'moving', 'held', 'open', 'elsewhere', 'checking', 'checking_page', 'left_open', 'left_open_released', 'kept'], true);
 
         $html = '<div class="orboni-latepoint-status orboni-latepoint-status-'.esc_attr($what).($good ? ' is-good' : ' is-bad').'" role="status"'
             .($go !== '' ? ' data-orboni-latepoint-redirect="'.esc_url($go).'"' : '').'>';
